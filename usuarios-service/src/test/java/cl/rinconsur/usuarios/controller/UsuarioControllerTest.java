@@ -3,8 +3,9 @@ package cl.rinconsur.usuarios.controller;
 import cl.rinconsur.usuarios.dto.ActualizarUsuarioRequest;
 import cl.rinconsur.usuarios.dto.CambiarContrasenaRequest;
 import cl.rinconsur.usuarios.dto.LoginRequest;
-import cl.rinconsur.usuarios.dto.RecuperarRequest;
+import cl.rinconsur.usuarios.dto.ConfirmarRecuperacionRequest;
 import cl.rinconsur.usuarios.dto.RegistroRequest;
+import cl.rinconsur.usuarios.dto.SolicitarRecuperacionRequest;
 import cl.rinconsur.usuarios.dto.UsuarioResponse;
 import cl.rinconsur.usuarios.service.UsuarioService;
 import org.junit.jupiter.api.Test;
@@ -62,13 +63,16 @@ class UsuarioControllerTest {
 
     @Test
     void recuperarYCambiarContrasenaLlamanAlServicio() {
-        RecuperarRequest recuperar = new RecuperarRequest("luis@correo.cl", "12345678-5", "Nueva123!");
+        SolicitarRecuperacionRequest solicitud = new SolicitarRecuperacionRequest("luis@correo.cl");
+        ConfirmarRecuperacionRequest confirmacion = new ConfirmarRecuperacionRequest("luis@correo.cl", "123456", "Nueva123!");
         CambiarContrasenaRequest cambio = new CambiarContrasenaRequest("Clave123!", "Nueva123!");
 
-        controlador.recuperar(recuperar);
+        controlador.solicitarRecuperacion(solicitud);
+        controlador.confirmarRecuperacion(confirmacion);
         controlador.cambiarContrasena(2L, cambio);
 
-        verify(servicio).recuperar(recuperar);
+        verify(servicio).solicitarRecuperacion(solicitud);
+        verify(servicio).confirmarRecuperacion(confirmacion);
         verify(servicio).cambiarContrasena(2L, cambio);
     }
 

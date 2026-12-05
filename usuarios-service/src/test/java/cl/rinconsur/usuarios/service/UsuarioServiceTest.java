@@ -5,8 +5,9 @@ import cl.rinconsur.usuarios.dto.ActualizarUsuarioRequest;
 import cl.rinconsur.usuarios.dto.CambiarContrasenaRequest;
 import cl.rinconsur.usuarios.dto.LoginRequest;
 import cl.rinconsur.usuarios.dto.PerfilDto;
-import cl.rinconsur.usuarios.dto.RecuperarRequest;
+import cl.rinconsur.usuarios.dto.ConfirmarRecuperacionRequest;
 import cl.rinconsur.usuarios.dto.RegistroRequest;
+import cl.rinconsur.usuarios.dto.SolicitarRecuperacionRequest;
 import cl.rinconsur.usuarios.dto.UsuarioResponse;
 import cl.rinconsur.usuarios.exception.AccesoDenegadoException;
 import cl.rinconsur.usuarios.exception.ConflictoException;
@@ -32,17 +33,21 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
 
+import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -62,6 +67,9 @@ class UsuarioServiceTest {
 
     @Mock
     private PasswordEncoder passwordEncoder;
+
+    @Mock
+    private CorreoService correoService;
 
     @InjectMocks
     private UsuarioService servicio;
@@ -307,36 +315,124 @@ class UsuarioServiceTest {
     }
 
     @Test
-    void recuperarCambiaLaContrasenaCuandoCorreoYRutCoinciden() {
+    void solicitarRecuperacionGuardaElCodigoEncriptadoYLoEnviaPorCorreo() {
         when(usuarioRepository.findByCorreoIgnoreCase("luis@correo.cl")).thenReturn(Optional.of(observador));
 
-        servicio.recuperar(new RecuperarRequest("luis@correo.cl", "12.345.678-5", "Nueva123!"));
+        servicio.solicitarRecuperacion(new SolicitarRecuperacionRequest("luis@correo.cl"));
 
-        assertEquals("NUEVO_HASH", observador.getContrasena());
-        verify(usuarioRepository).save(observador);
+        assertEquals("NUEVO_HASH", observador.getCodigoRecuperacion());
+        assertNotNull(observador.getCodigoExpira());
+        assertEquals(0, observador.getCodigoIntentos());
+        verify(correoService).enviar(eq("luis@correo.cl"), anyString(), anyString());
     }
 
     @Test
-    void recuperarConDatosQueNoCoincidenLanzaReglaDeNegocio() {
-        when(usuarioRepository.findByCorreoIgnoreCase("luis@correo.cl")).thenReturn(Optional.of(observador));
-
-        assertThrows(ReglaNegocioException.class,
-                () -> servicio.recuperar(new RecuperarRequest("luis@correo.cl", "10000013-K", "Nueva123!")));
-        assertThrows(ReglaNegocioException.class,
-                () -> servicio.recuperar(new RecuperarRequest("nadie@correo.cl", "12345678-5", "Nueva123!")));
-        assertThrows(ReglaNegocioException.class,
-                () -> servicio.recuperar(new RecuperarRequest(null, "12345678-5", "Nueva123!")));
-    }
-
-    @Test
-    void recuperarConCuentaDesactivadaOContrasenaDebilLanzaError() {
-        when(usuarioRepository.findByCorreoIgnoreCase("luis@correo.cl")).thenReturn(Optional.of(observador));
-        assertThrows(ReglaNegocioException.class,
-                () -> servicio.recuperar(new RecuperarRequest("luis@correo.cl", "12345678-5", "debil")));
+    void solicitarRecuperacionConCorreoInexistenteODesactivadoNoHaceNadaNiAvisa() {
+        servicio.solicitarRecuperacion(new SolicitarRecuperacionRequest("nadie@correo.cl"));
+        servicio.solicitarRecuperacion(new SolicitarRecuperacionRequest(null));
 
         observador.setActivo(false);
-        assertThrows(NoAutorizadoException.class,
-                () -> servicio.recuperar(new RecuperarRequest("luis@correo.cl", "12345678-5", "Nueva123!")));
+        when(usuarioRepository.findByCorreoIgnoreCase("luis@correo.cl")).thenReturn(Optional.of(observador));
+        servicio.solicitarRecuperacion(new SolicitarRecuperacionRequest("luis@correo.cl"));
+
+        verify(correoService, never()).enviar(anyString(), anyString(), anyString());
+    }
+
+    @Test
+    void confirmarRecuperacionConCodigoCorrectoCambiaLaContrasenaYBorraElCodigo() {
+        observador.setCodigoRecuperacion("HASH_CODIGO");
+        observador.setCodigoExpira(LocalDateTime.now().plusMinutes(5));
+        observador.setDebeCambiarClave(true);
+        when(usuarioRepository.findByCorreoIgnoreCase("luis@correo.cl")).thenReturn(Optional.of(observador));
+        when(passwordEncoder.matches("123456", "HASH_CODIGO")).thenReturn(true);
+
+        servicio.confirmarRecuperacion(new ConfirmarRecuperacionRequest("luis@correo.cl", "123456", "Nueva123!"));
+
+        assertEquals("NUEVO_HASH", observador.getContrasena());
+        assertNull(observador.getCodigoRecuperacion());
+        assertNull(observador.getCodigoExpira());
+        assertFalse(observador.isDebeCambiarClave());
+    }
+
+    @Test
+    void confirmarRecuperacionConCodigoMaloSumaUnIntentoYLanzaError() {
+        observador.setCodigoRecuperacion("HASH_CODIGO");
+        observador.setCodigoExpira(LocalDateTime.now().plusMinutes(5));
+        when(usuarioRepository.findByCorreoIgnoreCase("luis@correo.cl")).thenReturn(Optional.of(observador));
+
+        assertThrows(ReglaNegocioException.class,
+                () -> servicio.confirmarRecuperacion(new ConfirmarRecuperacionRequest("luis@correo.cl", "000000", "Nueva123!")));
+
+        assertEquals(1, observador.getCodigoIntentos());
+        assertEquals("HASH", observador.getContrasena());
+    }
+
+    @Test
+    void confirmarRecuperacionConCodigoVencidoOSinSolicitudLanzaError() {
+        when(usuarioRepository.findByCorreoIgnoreCase("luis@correo.cl")).thenReturn(Optional.of(observador));
+        assertThrows(ReglaNegocioException.class,
+                () -> servicio.confirmarRecuperacion(new ConfirmarRecuperacionRequest("luis@correo.cl", "123456", "Nueva123!")));
+
+        observador.setCodigoRecuperacion("HASH_CODIGO");
+        observador.setCodigoExpira(LocalDateTime.now().minusMinutes(1));
+        assertThrows(ReglaNegocioException.class,
+                () -> servicio.confirmarRecuperacion(new ConfirmarRecuperacionRequest("luis@correo.cl", "123456", "Nueva123!")));
+        assertThrows(ReglaNegocioException.class,
+                () -> servicio.confirmarRecuperacion(new ConfirmarRecuperacionRequest("nadie@correo.cl", "123456", "Nueva123!")));
+    }
+
+    @Test
+    void confirmarRecuperacionTrasMuchosIntentosBorraElCodigo() {
+        observador.setCodigoRecuperacion("HASH_CODIGO");
+        observador.setCodigoExpira(LocalDateTime.now().plusMinutes(5));
+        observador.setCodigoIntentos(5);
+        when(usuarioRepository.findByCorreoIgnoreCase("luis@correo.cl")).thenReturn(Optional.of(observador));
+        when(passwordEncoder.matches("123456", "HASH_CODIGO")).thenReturn(true);
+
+        assertThrows(ReglaNegocioException.class,
+                () -> servicio.confirmarRecuperacion(new ConfirmarRecuperacionRequest("luis@correo.cl", "123456", "Nueva123!")));
+
+        assertNull(observador.getCodigoRecuperacion());
+    }
+
+    @Test
+    void confirmarRecuperacionConContrasenaDebilLanzaError() {
+        observador.setCodigoRecuperacion("HASH_CODIGO");
+        observador.setCodigoExpira(LocalDateTime.now().plusMinutes(5));
+        when(usuarioRepository.findByCorreoIgnoreCase("luis@correo.cl")).thenReturn(Optional.of(observador));
+        when(passwordEncoder.matches("123456", "HASH_CODIGO")).thenReturn(true);
+
+        assertThrows(ReglaNegocioException.class,
+                () -> servicio.confirmarRecuperacion(new ConfirmarRecuperacionRequest("luis@correo.cl", "123456", "debil")));
+    }
+
+    @Test
+    void registrarSinContrasenaCreaUnaClaveTemporalYLaEnviaPorCorreo() {
+        RegistroRequest sinClave = new RegistroRequest("Ana Perez", "ana@correo.cl", null, "12.345.678-5",
+                "Observadora", "912345678", "Calle 123", "Santiago", 2L);
+        when(usuarioRepository.findByCorreoIgnoreCase("ana@correo.cl")).thenReturn(Optional.empty());
+        when(usuarioRepository.findByRut("12345678-5")).thenReturn(Optional.empty());
+
+        UsuarioResponse respuesta = servicio.registrar(sinClave);
+
+        assertTrue(respuesta.debeCambiarClave());
+        ArgumentCaptor<String> texto = ArgumentCaptor.forClass(String.class);
+        verify(correoService).enviar(eq("ana@correo.cl"), anyString(), texto.capture());
+        assertTrue(texto.getValue().contains("contraseña temporal"));
+    }
+
+    @Test
+    void registrarSinContrasenaBorraLaCuentaSiElCorreoFalla() {
+        RegistroRequest sinClave = new RegistroRequest("Ana Perez", "ana@correo.cl", "", "12.345.678-5",
+                "Observadora", "912345678", "Calle 123", "Santiago", 2L);
+        when(usuarioRepository.findByCorreoIgnoreCase("ana@correo.cl")).thenReturn(Optional.empty());
+        when(usuarioRepository.findByRut("12345678-5")).thenReturn(Optional.empty());
+        doThrow(new ReglaNegocioException("No se pudo enviar el correo"))
+                .when(correoService).enviar(anyString(), anyString(), anyString());
+
+        assertThrows(ReglaNegocioException.class, () -> servicio.registrar(sinClave));
+
+        verify(usuarioRepository).delete(any(Usuario.class));
     }
 
     @Test
@@ -345,6 +441,21 @@ class UsuarioServiceTest {
 
         assertEquals("NUEVO_HASH", observador.getContrasena());
         verify(usuarioRepository).save(observador);
+    }
+
+    @Test
+    void cambiarContrasenaApagaLaMarcaDeClaveTemporal() {
+        observador.setDebeCambiarClave(true);
+
+        servicio.cambiarContrasena(2L, new CambiarContrasenaRequest("Clave123!", "Nueva123!"));
+
+        assertFalse(observador.isDebeCambiarClave());
+    }
+
+    @Test
+    void cambiarContrasenaPorLaMismaClaveLanzaError() {
+        assertThrows(ReglaNegocioException.class,
+                () -> servicio.cambiarContrasena(2L, new CambiarContrasenaRequest("Clave123!", "Clave123!")));
     }
 
     @Test
@@ -358,24 +469,34 @@ class UsuarioServiceTest {
     }
 
     @Test
-    void subirAvatarGuardaLaFotoNuevaYBorraLaAnterior() {
+    void subirAvatarGuardaElArchivoEnElServidorYSoloElNombreEnLaBd() {
         observador.setAvatar("viejo.jpg");
         MockMultipartFile foto = new MockMultipartFile("archivo", "foto.png", "image/png", new byte[]{1, 2, 3});
         when(almacenamientoService.guardar(foto)).thenReturn("nuevo.jpg");
 
         UsuarioResponse respuesta = servicio.subirAvatar(2L, foto, 2L);
 
+        assertEquals("nuevo.jpg", observador.getAvatar());
         assertTrue(respuesta.avatarUrl().contains("/api/usuarios/2/avatar?v=nuevo.jpg"));
         verify(almacenamientoService).eliminar("viejo.jpg");
     }
 
     @Test
-    void obtenerAvatarDevuelveLosBytesOLanzaErrorSiNoHayFoto() {
+    void subirAvatarSiLaImagenEsInvalidaNoCambiaNada() {
+        MockMultipartFile texto = new MockMultipartFile("archivo", "f.txt", "text/plain", new byte[]{1});
+        when(almacenamientoService.guardar(texto)).thenThrow(new ReglaNegocioException("El archivo debe ser una imagen"));
+
+        assertThrows(ReglaNegocioException.class, () -> servicio.subirAvatar(2L, texto, 2L));
+        assertNull(observador.getAvatar());
+        verify(almacenamientoService, never()).eliminar(any());
+    }
+
+    @Test
+    void obtenerAvatarLeeElArchivoDelServidorOLanzaErrorSiNoHayFoto() {
         assertThrows(RecursoNoEncontradoException.class, () -> servicio.obtenerAvatar(2L));
 
         observador.setAvatar("foto.jpg");
         when(almacenamientoService.leer("foto.jpg")).thenReturn(new byte[]{9});
-
         assertEquals(1, servicio.obtenerAvatar(2L).length);
     }
 

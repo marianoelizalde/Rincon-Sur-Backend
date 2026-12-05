@@ -5,8 +5,9 @@ import cl.rinconsur.usuarios.dto.ActualizarUsuarioRequest;
 import cl.rinconsur.usuarios.dto.CambiarContrasenaRequest;
 import cl.rinconsur.usuarios.dto.LoginRequest;
 import cl.rinconsur.usuarios.dto.PerfilDto;
-import cl.rinconsur.usuarios.dto.RecuperarRequest;
+import cl.rinconsur.usuarios.dto.ConfirmarRecuperacionRequest;
 import cl.rinconsur.usuarios.dto.RegistroRequest;
+import cl.rinconsur.usuarios.dto.SolicitarRecuperacionRequest;
 import cl.rinconsur.usuarios.dto.UsuarioResponse;
 import cl.rinconsur.usuarios.exception.AccesoDenegadoException;
 import cl.rinconsur.usuarios.exception.ConflictoException;
@@ -18,11 +19,16 @@ import cl.rinconsur.usuarios.repository.UsuarioRepository;
 import cl.rinconsur.usuarios.util.Validaciones;
 import feign.FeignException;
 import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
 import org.springframework.web.servlet.support.ServletUriComponentsBuilder;
 
+import java.security.SecureRandom;
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -35,6 +41,14 @@ public class UsuarioService {
     private final PerfilClient perfilClient;
     private final AlmacenamientoService almacenamientoService;
     private final PasswordEncoder passwordEncoder;
+    private final CorreoService correoService;
+
+    // minutos que dura el codigo de recuperacion (se cambia en application.properties)
+    @Value("${app.recuperacion.minutos:15}")
+    private long minutosCodigo = 15;
+
+    private static final int MAX_INTENTOS_CODIGO = 5;
+    private static final SecureRandom AZAR = new SecureRandom();
 
     public List<UsuarioResponse> listar(String buscar, Long perfilId, Boolean activo) {
         Map<Long, String> perfiles = mapaDePerfiles();
@@ -69,7 +83,12 @@ public class UsuarioService {
         String telefono = Validaciones.telefono(datos.telefono());
         String direccion = Validaciones.direccion(datos.direccion());
         String comuna = Validaciones.comuna(datos.comuna());
-        Validaciones.contrasena(datos.contrasena());
+        // si el supervisor no manda clave, el sistema crea una temporal y se la envia al usuario por correo
+        boolean claveTemporal = datos.contrasena() == null || datos.contrasena().isBlank();
+        String clave = claveTemporal ? generarClaveTemporal() : datos.contrasena();
+        if (!claveTemporal) {
+            Validaciones.contrasena(clave);
+        }
         if (datos.perfilId() == null) {
             throw new ReglaNegocioException("Elige un perfil");
         }
@@ -85,7 +104,8 @@ public class UsuarioService {
         Usuario nuevo = Usuario.builder()
                 .nombre(nombre)
                 .correo(correo)
-                .contrasena(passwordEncoder.encode(datos.contrasena()))
+                .contrasena(passwordEncoder.encode(clave))
+                .debeCambiarClave(claveTemporal)
                 .rut(rut)
                 .cargo(cargo)
                 .telefono(telefono)
@@ -94,7 +114,21 @@ public class UsuarioService {
                 .perfilId(datos.perfilId())
                 .activo(true)
                 .build();
-        return aRespuesta(usuarioRepository.save(nuevo));
+        Usuario guardado = usuarioRepository.save(nuevo);
+        if (claveTemporal) {
+            try {
+                correoService.enviar(correo, "Tu cuenta en Rincón Sur",
+                        "Hola " + nombre + ",\n\n"
+                                + "Un supervisor creó tu cuenta en Rincón Sur.\n\n"
+                                + "Tu contraseña temporal es: " + clave + "\n\n"
+                                + "Ingresa con tu correo y esa contraseña. La app te va a pedir que elijas una contraseña propia.\n");
+            } catch (RuntimeException e) {
+                // si no llego el correo el usuario nunca sabria su clave, asi que no dejamos la cuenta creada
+                usuarioRepository.delete(guardado);
+                throw e;
+            }
+        }
+        return aRespuesta(guardado);
     }
 
     public UsuarioResponse actualizar(Long id, ActualizarUsuarioRequest datos, Long idActor) {
@@ -157,19 +191,75 @@ public class UsuarioService {
         return aRespuesta(usuario);
     }
 
-    public void recuperar(RecuperarRequest datos) {
-        String rut = Validaciones.rut(datos.rut());
+    public void solicitarRecuperacion(SolicitarRecuperacionRequest datos) {
         Usuario usuario = datos.correo() == null ? null
                 : usuarioRepository.findByCorreoIgnoreCase(datos.correo().trim()).orElse(null);
-        if (usuario == null || !usuario.getRut().equals(rut)) {
-            throw new ReglaNegocioException("El correo y el RUT no coinciden con ninguna cuenta");
+        // si el correo no existe o la cuenta esta desactivada no decimos nada, asi nadie puede averiguar quien tiene cuenta
+        if (usuario == null || !usuario.isActivo()) {
+            return;
         }
-        if (!usuario.isActivo()) {
-            throw new NoAutorizadoException("Tu cuenta está desactivada. Habla con un supervisor");
+        String codigo = String.format("%06d", AZAR.nextInt(1_000_000));
+        usuario.setCodigoRecuperacion(passwordEncoder.encode(codigo));
+        usuario.setCodigoExpira(LocalDateTime.now().plusMinutes(minutosCodigo));
+        usuario.setCodigoIntentos(0);
+        usuarioRepository.save(usuario);
+
+        correoService.enviar(usuario.getCorreo(), "Código para recuperar tu contraseña",
+                "Hola " + usuario.getNombre() + ",\n\n"
+                        + "Tu código para recuperar la contraseña es: " + codigo + "\n\n"
+                        + "Sirve por " + minutosCodigo + " minutos. Si no lo pediste tú, ignora este mensaje.\n");
+    }
+
+    public void confirmarRecuperacion(ConfirmarRecuperacionRequest datos) {
+        Usuario usuario = datos.correo() == null ? null
+                : usuarioRepository.findByCorreoIgnoreCase(datos.correo().trim()).orElse(null);
+        String mensajeGeneral = "El código no es válido o ya venció. Pide uno nuevo";
+        if (usuario == null || !usuario.isActivo() || usuario.getCodigoRecuperacion() == null
+                || usuario.getCodigoExpira() == null || usuario.getCodigoExpira().isBefore(LocalDateTime.now())) {
+            throw new ReglaNegocioException(mensajeGeneral);
+        }
+        if (usuario.getCodigoIntentos() >= MAX_INTENTOS_CODIGO) {
+            borrarCodigo(usuario);
+            usuarioRepository.save(usuario);
+            throw new ReglaNegocioException("Demasiados intentos. Pide un código nuevo");
+        }
+        if (datos.codigo() == null || !passwordEncoder.matches(datos.codigo().trim(), usuario.getCodigoRecuperacion())) {
+            usuario.setCodigoIntentos(usuario.getCodigoIntentos() + 1);
+            usuarioRepository.save(usuario);
+            throw new ReglaNegocioException(mensajeGeneral);
         }
         Validaciones.contrasena(datos.nuevaContrasena());
         usuario.setContrasena(passwordEncoder.encode(datos.nuevaContrasena()));
+        usuario.setDebeCambiarClave(false);
+        borrarCodigo(usuario);
         usuarioRepository.save(usuario);
+    }
+
+    private void borrarCodigo(Usuario usuario) {
+        usuario.setCodigoRecuperacion(null);
+        usuario.setCodigoExpira(null);
+        usuario.setCodigoIntentos(0);
+    }
+
+    // arma una clave de 10 caracteres que cumple las mismas reglas que Validaciones.contrasena
+    private String generarClaveTemporal() {
+        String mayusculas = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+        String minusculas = "abcdefghijkmnpqrstuvwxyz";
+        String numeros = "23456789";
+        String especiales = "!#$%&*?";
+        String todos = mayusculas + minusculas + numeros + especiales;
+        List<Character> letras = new ArrayList<>();
+        letras.add(mayusculas.charAt(AZAR.nextInt(mayusculas.length())));
+        letras.add(minusculas.charAt(AZAR.nextInt(minusculas.length())));
+        letras.add(numeros.charAt(AZAR.nextInt(numeros.length())));
+        letras.add(especiales.charAt(AZAR.nextInt(especiales.length())));
+        while (letras.size() < 10) {
+            letras.add(todos.charAt(AZAR.nextInt(todos.length())));
+        }
+        Collections.shuffle(letras, AZAR);
+        StringBuilder clave = new StringBuilder();
+        letras.forEach(clave::append);
+        return clave.toString();
     }
 
     public void cambiarContrasena(Long id, CambiarContrasenaRequest datos) {
@@ -178,7 +268,12 @@ public class UsuarioService {
             throw new NoAutorizadoException("La contraseña actual es incorrecta");
         }
         Validaciones.contrasena(datos.nueva());
+        // con la clave temporal no se puede quedar: tiene que elegir una distinta
+        if (datos.actual().equals(datos.nueva())) {
+            throw new ReglaNegocioException("La contraseña nueva debe ser distinta a la actual");
+        }
         usuario.setContrasena(passwordEncoder.encode(datos.nueva()));
+        usuario.setDebeCambiarClave(false);
         usuarioRepository.save(usuario);
     }
 
@@ -187,9 +282,20 @@ public class UsuarioService {
         Usuario usuario = buscar(id);
         String anterior = usuario.getAvatar();
 
-        usuario.setAvatar(almacenamientoService.guardar(archivo));
-        Usuario guardado = usuarioRepository.save(usuario);
+        // el archivo se guarda en una carpeta del servidor y en la BD dejo solo su nombre (la url)
+        // asi la BD no se llena de imagenes pesadas, que es lo que pidio el profe
+        String nombreNuevo = almacenamientoService.guardar(archivo);
+        usuario.setAvatar(nombreNuevo);
+        Usuario guardado;
+        try {
+            guardado = usuarioRepository.save(usuario);
+        } catch (RuntimeException e) {
+            // si fallo la BD no dejo la foto huerfana en la carpeta
+            almacenamientoService.eliminar(nombreNuevo);
+            throw e;
+        }
 
+        // borro la foto vieja para no acumular archivos
         almacenamientoService.eliminar(anterior);
         return aRespuesta(guardado);
     }
@@ -278,7 +384,8 @@ public class UsuarioService {
                 usuario.isActivo(),
                 usuario.getPerfilId(),
                 perfilNombre,
-                urlAvatar(usuario)
+                urlAvatar(usuario),
+                usuario.isDebeCambiarClave()
         );
     }
 

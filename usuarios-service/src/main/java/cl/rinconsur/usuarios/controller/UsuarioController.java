@@ -3,8 +3,9 @@ package cl.rinconsur.usuarios.controller;
 import cl.rinconsur.usuarios.dto.ActualizarUsuarioRequest;
 import cl.rinconsur.usuarios.dto.CambiarContrasenaRequest;
 import cl.rinconsur.usuarios.dto.LoginRequest;
-import cl.rinconsur.usuarios.dto.RecuperarRequest;
+import cl.rinconsur.usuarios.dto.ConfirmarRecuperacionRequest;
 import cl.rinconsur.usuarios.dto.RegistroRequest;
+import cl.rinconsur.usuarios.dto.SolicitarRecuperacionRequest;
 import cl.rinconsur.usuarios.dto.UsuarioResponse;
 import cl.rinconsur.usuarios.service.UsuarioService;
 import jakarta.validation.Valid;
@@ -59,10 +60,18 @@ public class UsuarioController {
         return usuarioService.iniciarSesion(datos);
     }
 
-    @PostMapping("/recuperar")
+    // paso 1: el usuario pone su correo y le llega un codigo
+    @PostMapping("/recuperar/solicitar")
     @ResponseStatus(HttpStatus.NO_CONTENT)
-    public void recuperar(@Valid @RequestBody RecuperarRequest datos) {
-        usuarioService.recuperar(datos);
+    public void solicitarRecuperacion(@Valid @RequestBody SolicitarRecuperacionRequest datos) {
+        usuarioService.solicitarRecuperacion(datos);
+    }
+
+    // paso 2: pone el codigo del correo y su clave nueva
+    @PostMapping("/recuperar/confirmar")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void confirmarRecuperacion(@Valid @RequestBody ConfirmarRecuperacionRequest datos) {
+        usuarioService.confirmarRecuperacion(datos);
     }
 
     @PutMapping("/{id}")

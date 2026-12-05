@@ -16,6 +16,8 @@ import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 
+import java.time.LocalDateTime;
+
 @Entity
 @Table(name = "usuarios")
 @Getter
@@ -68,6 +70,22 @@ public class Usuario {
     @Column(name = "perfil_id", nullable = false)
     private Long perfilId;
 
+    // en la BD guardo solo el nombre del archivo de la foto (la url); la imagen en si queda en una carpeta del servidor.
+    // tambien sirve para que la app sepa cuando cambio la foto
     @Column(length = 100)
     private String avatar;
+
+    // se pone en true cuando la clave la genero el sistema y el usuario aun no la cambia
+    @Column(name = "debe_cambiar_clave", nullable = false)
+    private boolean debeCambiarClave;
+
+    // datos para recuperar la clave: el codigo se guarda encriptado y con hora de vencimiento
+    @Column(name = "codigo_recuperacion", length = 100)
+    private String codigoRecuperacion;
+
+    @Column(name = "codigo_expira")
+    private LocalDateTime codigoExpira;
+
+    @Column(name = "codigo_intentos", nullable = false)
+    private int codigoIntentos;
 }

@@ -16,7 +16,7 @@ public record RegistroRequest(
         @Size(max = 120, message = "El correo no puede pasar de 120 caracteres")
         String correo,
 
-        @NotBlank(message = "La contraseña es obligatoria")
+        // ahora es opcional: si viene vacia el servidor crea una clave temporal y la manda por correo
         String contrasena,
 
         @NotBlank(message = "El RUT es obligatorio")
